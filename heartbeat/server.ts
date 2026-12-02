@@ -32,7 +32,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { existsSync, readFileSync } from 'node:fs'
 import { initSentry, captureException, fatalAndExit } from './sentry.js'
-import { type CronSpec, parseCron, nextCronTick, cronSearchSeed } from './cron.js'
+import { type CronSpec, parseCron, nextCronTick, cronSearchSeed, firedEarly } from './cron.js'
 
 initSentry('heartbeat')
 
@@ -222,7 +222,25 @@ function schedule(s: Schedule): void {
   console.error(
     `[heartbeat] "${s.label}" next tick at ${nextAt.toISOString()} (in ${(delayMs / 60000).toFixed(2)} min, ${mode}, file=${s.file})`,
   )
+  arm(s, nextAt, delayMs)
+}
+
+// Arm a one-shot timer for `nextAt`. WSL/Hyper-V clock instability can wake a
+// setTimeout minutes before its deadline; firing then would re-select the same
+// cron minute on reschedule and emit a duplicate tick. So on an early wake we
+// re-arm for the remaining time instead of firing — converges to nextAt within
+// the grace window without ever double-firing. See firedEarly in cron.ts.
+function arm(s: Schedule, nextAt: Date, delayMs: number): void {
   setTimeout(async () => {
+    const now = Date.now()
+    if (firedEarly(nextAt.getTime(), now)) {
+      const earlyMs = nextAt.getTime() - now
+      console.error(
+        `[heartbeat] "${s.label}" woke ${(earlyMs / 1000).toFixed(1)}s early (clock jump?); re-arming, not firing`,
+      )
+      arm(s, nextAt, Math.max(1_000, earlyMs))
+      return
+    }
     await tick(s)
     schedule(s)
   }, delayMs)

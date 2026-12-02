@@ -196,6 +196,8 @@ The optional `autopost` / `marker` flags are read by `hooks/mattermost-autopost.
 | `reply(channel_id, text)` | Respond to an inbound Mattermost message. |
 | `post(text)` | Proactively post to the server's configured default channel. |
 | `react(post_id, emoji)` | Add an emoji reaction without replying. Used by `links`. |
+| `history(limit?)` | Read recent channel messages (oldest→newest) to recall earlier conversation after a context reset. |
+| `search(query)` | Keyword-search this channel's history. |
 
 `reply` and `post` reject empty/whitespace text — if you have nothing to say, stay silent. Set `MATTERMOST_INJECT_TARGET=<session>:<window>` on the MCP env to drive a non-CC TUI through tmux instead of CC channel notifications.
 
@@ -231,6 +233,20 @@ Plugin code comes from `~/.claude/plugins/` (already mounted via `~/.claude`). T
 1. **Per-project install registration.** Enabling in `settings.local.json` isn't enough — the plugin must also be *installed* for the agent's project path. Attach to the agent's tmux window and run `/plugins` → Install. This writes a `projectPath` entry to `~/.claude/plugins/installed_plugins.json`.
 2. **Local services the plugin talks to.** Plugin host configs often use `127.0.0.1` which doesn't reach the container. Workaround: attach Janus to the service's Docker network (`external: true` in `docker-compose.yml`) and bind-mount a janus-specific config file over the plugin's expected path. See `agents/geordi/hindsight-claude-code.json` for a worked example.
 
+## Production failure modes
+
+These agents run unattended around the clock on a Windows/WSL2 Docker Desktop host. Most of the code outside the bridge exists because something broke in production. Each entry below lists what failed, how it showed up, and the change that handles it.
+
+| Failure | Symptom | Fix |
+|---|---|---|
+| **Half-dead Mattermost websocket.** When Mattermost restarts, the client's socket can be left open with no TCP reset ever delivered. | The agent stops receiving messages indefinitely while every process still looks healthy. | `mattermost.ts` sends an application-level `ping` every 30s (`MATTERMOST_PING_INTERVAL_MS`). If a full interval passes with no frame back, the socket is torn down. A real `close` and a keepalive timeout share one loss handler that runs at most once per socket, so they can't both schedule a reconnect. Reconnects back off exponentially from 1s to 30s and reset after a successful open. |
+| **Messages sent during an outage.** The websocket only carries live events. | Anything posted while the connection was down never reached the agent. | The last delivered post's position is saved to `last-seen-<channel>.json`. On every (re)connect the client fetches recent posts and delivers the ones it missed, oldest first. Live posts that arrive during the backfill are held back so ordering is kept. |
+| **Duplicate delivery.** Hermes runs a separate MCP server process per tier, and each one subscribes to the same channel. Backfill and live events can also overlap. | Each process would inject the same message into the agent's pane, so it ran twice. | Every post goes through one `deliver()` function with a per-process id set. On the tmux-inject path, an `O_EXCL` marker file per `post_id` decides which process handles it: the first to create the file wins, and the rest skip. |
+| **Agent dies mid-task on a Planka card.** The card's `in_flight` lock is released only by `events.complete`, and the throttle gate reopens only on a Stop hook from the same agent. | After a crash or OOM, that card got no further events, and once the gate closed no bundle for any card was dispatched until the server restarted. | The dispatcher sweeps on every tick. Locks older than `PLANKA_CHANNEL_INFLIGHT_TIMEOUT_MS` (15 min) are abandoned with an audit row, and orphaned locks with no bundle are cleared immediately. A synthetic Stop then reopens the gate. |
+| **Early timer wakeups.** WSL/Hyper-V clock instability can wake a `setTimeout` minutes before its deadline. | A 5:00 cron heartbeat fired at 4:49, 4:59 and 5:00. Each early fire re-armed for the same minute, so the daily content job ran three times. | `firedEarly()` in `heartbeat/cron.ts`: a wake more than 5s early re-arms for the remaining time instead of firing. It's covered by a regression test built from the real timestamps. |
+| **Stale bind mounts after a host crash.** After a hard Windows/WSL crash, Docker Desktop loses the source of single-file bind mounts such as `~/.claude.json`. | Every agent container fails init with `OCI runtime create failed … no such file or directory` (exit 127). `restart: unless-stopped` retries the same broken mount indefinitely. | `scripts/boot-recovery.sh` runs at `@reboot`. It waits for the Docker daemon, removes leftover containers (including compose's half-created `<hash>_<service>` ones), and runs `up -d --force-recreate` so the mount sources are resolved again. |
+| **OAuth token rotation.** Claude Code refreshes `~/.claude/.credentials.json` by writing a new file and renaming it over the old one. A single-file bind mount keeps pointing at the old inode. | Consumers that mount just that file keep an expired token, and their LLM calls fail without any clear error. | `scripts/refresh-claude-creds.sh` runs every minute from cron. It copies the file atomically into a dedicated directory, which consumers mount instead, and can optionally rsync it to another host. |
+
 ## CLI (`janus`)
 
 A small zero-dep Node CLI in `cli/` wraps the common docker+tmux operations.
@@ -255,7 +271,6 @@ Inside an attached session: `Ctrl-b d` detaches (agents keep running); `Ctrl-b n
 
 - **OpenCode + Codex bridges** — `opencode.md` has the integration notes; only the post-turn hook is left to write (the input side is already runtime-agnostic).
 - **Container ops** — nightly auto-update, CLI stubs (`restart` / `update` / `status`).
-- **Mattermost** — file/image attachment support.
 
 ## License
 

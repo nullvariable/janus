@@ -23,9 +23,18 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 
-import { MattermostClient } from './mattermost.js'
+import { MattermostClient, type MattermostPost, type MattermostFileInfo } from './mattermost.js'
 import { loadAccess, isAllowed } from './access.js'
 import { initSentry, captureException } from './sentry.js'
+import {
+  classifyInbound,
+  isImageAttachment,
+  composeInboundContent,
+  applyInboundPrefix,
+  formatChannelPosts,
+  parseSystemEventAllowlist,
+  isSuppressedSystemPost,
+} from './inbound.js'
 
 initSentry('mattermost-channel')
 
@@ -99,6 +108,46 @@ const INJECT_ENTER_GAP_MS = Number(process.env.MATTERMOST_INJECT_ENTER_GAP_MS ??
 // (e.g. for runtimes that don't speak /queue) or override with the runtime's
 // equivalent (`/q `, etc.). Trailing space matters.
 const INJECT_PREFIX = process.env.MATTERMOST_INJECT_PREFIX ?? '/queue '
+
+// File attachments: when MATTERMOST_FILE_DIR is set (opt-in per agent), EVERY
+// attachment on an inbound post is downloaded here and its local path appended
+// to the injected message. Images get an `[image: …]` tag (Hermes's vision
+// helper auto-analyzes them); all other files get `[file: …]` so the agent can
+// open them with its own tools (read_file, transcription, shell, …). Point this
+// at a NON-vault workdir path so downloads don't sync to the user's devices.
+// Unset → attachments ignored (prior behaviour, e.g. the links agent).
+// MATTERMOST_IMAGE_DIR is honoured as a legacy alias.
+const FILE_DIR = process.env.MATTERMOST_FILE_DIR ?? process.env.MATTERMOST_IMAGE_DIR ?? ''
+
+// Standing handler instruction, prepended to the body of EVERY inbound post
+// before it reaches the agent. Both delivery paths honour it.
+//
+// The default binding of post -> behaviour is the agent's CLAUDE.md ("refer to
+// your CLAUDE.md", see INSTRUCTIONS below). That is instructional: it depends
+// on the model still having the relevant CLAUDE.md section in view and electing
+// to apply it. For a single-purpose channel with a non-negotiable handler (e.g.
+// a #memos channel where every post must run one spec verbatim and must never
+// get a conversational reply), that indirection is the failure mode. Setting
+// MATTERMOST_INBOUND_PREFIX welds the pointer to the wake event itself, so it
+// survives compaction and cannot be reasoned away.
+//
+// Keep it to one or two sentences that name the handler; it is NOT a place for
+// the handler's content. Only worth setting on channels that have exactly one
+// correct response shape - on a general chat channel it just burns tokens.
+//
+// Unset/empty -> no prefix, byte-identical to the prior behaviour.
+const INBOUND_PREFIX = process.env.MATTERMOST_INBOUND_PREFIX ?? ''
+
+// System posts (user joined/left channel, member added/removed, header
+// changed, …) arrive as normal `posted` events with a `system_*` type. They
+// are dropped by default so agents don't trigger on channel housekeeping.
+// Opt a stack in via MATTERMOST_ALLOW_SYSTEM_EVENTS in its .env / .mcp.json:
+// "all" forwards every system post; a comma-separated list of types (e.g.
+// "system_join_channel,system_leave_channel") forwards only those.
+const SYSTEM_EVENT_ALLOWLIST = parseSystemEventAllowlist(process.env.MATTERMOST_ALLOW_SYSTEM_EVENTS)
+const FILE_MAX_AGE_MS = Number(
+  process.env.MATTERMOST_FILE_MAX_AGE_MS ?? process.env.MATTERMOST_IMAGE_MAX_AGE_MS ?? String(24 * 60 * 60 * 1000),
+)
 
 interface QueuedInjection { wrapped: string; postId: string }
 const injectQueue: QueuedInjection[] = []
@@ -249,17 +298,122 @@ function enqueueInject(wrapped: string, postId: string) {
   void drainInject()
 }
 
+// Direct-command bypass for messages starting with "!". Unlike enqueueInject,
+// this skips the <channel> wrapper AND the /queue prefix and sends the command
+// immediately (not through the serialized inject queue), so it can interrupt a
+// running turn. An empty command (bare "!") sends Escape — a graceful stop.
+async function sendDirectCommand(cmd: string, postId: string): Promise<void> {
+  if (!INJECT_TARGET) return
+  if (alreadyInjected(postId)) {
+    console.error(`[mattermost-channel] cmd dedup: dropping duplicate post ${postId}`)
+    return
+  }
+
+  // Bare "!" → graceful interrupt (Escape). No Enter.
+  if (cmd === '') {
+    const esc = tmux(['send-keys', '-t', INJECT_TARGET, 'Escape'])
+    if (esc.code !== 0) {
+      console.error(`[mattermost-channel] send-keys (Escape) failed (post ${postId}): ${esc.stderr.trim()}`)
+      return
+    }
+    console.error(`[mattermost-channel] sent interrupt (Escape) to ${INJECT_TARGET} (post ${postId})`)
+    return
+  }
+
+  // Direct command: literal text, no wrapper, no /queue. Content then Enter,
+  // with the same paste-flush gap the queued path uses so the newline actually
+  // submits on WSL2 (see drainInject).
+  const typed = tmux(['send-keys', '-t', INJECT_TARGET, cmd])
+  if (typed.code !== 0) {
+    console.error(`[mattermost-channel] send-keys (cmd) failed (post ${postId}): ${typed.stderr.trim()}`)
+    return
+  }
+  await new Promise((r) => setTimeout(r, INJECT_ENTER_GAP_MS))
+  const submit = tmux(['send-keys', '-t', INJECT_TARGET, 'Enter'])
+  if (submit.code !== 0) {
+    console.error(`[mattermost-channel] send-keys (Enter) failed (post ${postId}): ${submit.stderr.trim()}`)
+    return
+  }
+  console.error(`[mattermost-channel] direct command ${JSON.stringify(cmd)} sent to ${INJECT_TARGET} (post ${postId})`)
+}
+
+// Delete stale downloads so FILE_DIR doesn't grow unbounded.
+function pruneFileDir(): void {
+  if (!FILE_DIR) return
+  try {
+    mkdirSync(FILE_DIR, { recursive: true })
+    const now = Date.now()
+    for (const name of readdirSync(FILE_DIR)) {
+      const p = join(FILE_DIR, name)
+      try {
+        if (now - statSync(p).mtimeMs > FILE_MAX_AGE_MS) unlinkSync(p)
+      } catch { /* ignore per-file races */ }
+    }
+  } catch (e: any) {
+    console.error(`[mattermost-channel] file dir prune failed: ${e?.message ?? e}`)
+  }
+}
+
+// Build a collision-safe on-disk filename that preserves the original name and
+// (critically for images) its extension, so extract_image_refs can detect it.
+function attachmentFilename(postId: string, f: MattermostFileInfo): string {
+  let name = (f.name || '').trim()
+  const ext = (f.extension || '').trim()
+  if (!name) name = ext ? `${f.id}.${ext}` : f.id
+  else if (ext && !name.toLowerCase().endsWith(`.${ext.toLowerCase()}`)) name = `${name}.${ext}`
+  const safe = name.replace(/[^A-Za-z0-9._-]/g, '_')
+  return `${postId}-${safe}`
+}
+
+// Download EVERY attachment on a post into FILE_DIR, split into image vs other
+// so the caller can tag them appropriately in the injected message.
+async function downloadPostAttachments(
+  post: MattermostPost,
+): Promise<{ images: string[]; files: string[] }> {
+  const out = { images: [] as string[], files: [] as string[] }
+  if (!FILE_DIR) return out
+  // metadata.files carries name/extension/mime; fall back to file_ids + a
+  // /info fetch when the websocket payload only had ids.
+  let infos = post.metadata?.files ?? []
+  if (infos.length === 0 && post.file_ids?.length) {
+    for (const id of post.file_ids) {
+      try {
+        infos.push(await mmClient.getFileInfo(id))
+      } catch (e: any) {
+        console.error(`[mattermost-channel] file info failed (${id}): ${e?.message ?? e}`)
+      }
+    }
+  }
+  if (infos.length === 0) return out
+
+  pruneFileDir()
+  for (const f of infos) {
+    const dest = join(FILE_DIR, attachmentFilename(post.id, f))
+    const isImage = isImageAttachment(f)
+    try {
+      const n = await mmClient.downloadFile(f.id, dest)
+      console.error(`[mattermost-channel] downloaded ${isImage ? 'image' : 'file'} ${f.id} (${n} bytes) -> ${dest}`)
+      ;(isImage ? out.images : out.files).push(dest)
+    } catch (e: any) {
+      console.error(`[mattermost-channel] attachment download failed (${f.id}): ${e?.message ?? e}`)
+    }
+  }
+  return out
+}
+
 // ---------------------------------------------------------------------------
 // MCP Server
 // ---------------------------------------------------------------------------
 
 const INSTRUCTIONS = `Messages arrive from Mattermost as <channel source="mattermost" channel_id="..." post_id="..." username="..." ts="...">.
 
-Three tools are available:
+Tools available:
 
 - **reply**: respond to an inbound message in its channel. Pass the channel_id from the inbound event meta. Do NOT set root_id (no threading).
 - **post**: proactively post a new message to this server's default channel (the one this MCP server is configured for). Use when you have something to say without an inbound message — e.g., after a heartbeat-triggered task completes, or when the user invokes you from the terminal without a chat context.
 - **react**: add an emoji reaction to an inbound post. Use to silently acknowledge an action (e.g. "bookmark" after saving a link) without posting a reply.
+- **history**: read recent messages from this channel to recall earlier conversation (your live context resets periodically, so use this to look back).
+- **search**: keyword-search this channel's history to find when something was discussed.
 
 If you have nothing meaningful to say, do NOT call either tool — stay silent. Empty messages are rejected. Don't reply to human-to-human conversation that isn't directed at you, and don't confirm successful actions when no confirmation is needed.
 
@@ -377,6 +531,29 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['post_id', 'emoji'],
       },
     },
+    {
+      name: 'history',
+      description:
+        "Read recent messages from this channel's history. Use to recall what was discussed earlier — your running chat context resets periodically, so this is how you look back over the conversation. Returns an oldest→newest transcript.",
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          limit: { type: 'number' as const, description: 'How many recent messages to fetch (default 50, max 200)' },
+        },
+      },
+    },
+    {
+      name: 'search',
+      description:
+        'Search this channel\'s history for past messages matching keywords. Use to find when something was discussed (e.g. "dentist", "grocery list"). Returns matching messages oldest→newest.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          query: { type: 'string' as const, description: 'Search terms' },
+        },
+        required: ['query'],
+      },
+    },
   ],
 }))
 
@@ -447,6 +624,36 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
+  if (req.params.name === 'history') {
+    const { limit } = (req.params.arguments ?? {}) as { limit?: number }
+    try {
+      const posts = await mmClient.getChannelPosts(MATTERMOST_CHANNEL_ID, limit ?? 50)
+      const names = await mmClient.resolveUsernames(posts.map((p) => p.user_id))
+      return { content: [{ type: 'text' as const, text: formatChannelPosts(posts, names) }] }
+    } catch (err) {
+      captureException(err, { mcp_tool: 'history' })
+      const msg = err instanceof Error ? err.message : String(err)
+      return { content: [{ type: 'text' as const, text: `error: ${msg}` }], isError: true }
+    }
+  }
+
+  if (req.params.name === 'search') {
+    const { query } = (req.params.arguments ?? {}) as { query?: string }
+    if (!query || !query.trim()) {
+      return { content: [{ type: 'text' as const, text: 'error: search requires a non-empty query' }], isError: true }
+    }
+    try {
+      const posts = await mmClient.searchChannelPosts(MATTERMOST_CHANNEL_ID, query.trim())
+      const names = await mmClient.resolveUsernames(posts.map((p) => p.user_id))
+      const header = posts.length ? `${posts.length} match(es) for "${query.trim()}":\n` : ''
+      return { content: [{ type: 'text' as const, text: header + formatChannelPosts(posts, names) }] }
+    } catch (err) {
+      captureException(err, { mcp_tool: 'search' })
+      const msg = err instanceof Error ? err.message : String(err)
+      return { content: [{ type: 'text' as const, text: `error: ${msg}` }], isError: true }
+    }
+  }
+
   throw new Error(`unknown tool: ${req.params.name}`)
 })
 
@@ -492,7 +699,23 @@ mmClient = new MattermostClient({
   token: MATTERMOST_BOT_TOKEN,
   channelId: MATTERMOST_CHANNEL_ID,
 
+  // Detect half-dead websockets (mattermost bounced, no TCP reset) within
+  // ~2 ping intervals instead of hanging deaf forever.
+  pingIntervalMs: Number(process.env.MATTERMOST_PING_INTERVAL_MS ?? '30000'),
+
+  // Persist the last-delivered post position so posts made while the
+  // connection was down are backfilled on (re)connect instead of lost.
+  stateFile: join(STATE_DIR, `last-seen-${MATTERMOST_CHANNEL_ID}.json`),
+
   async onPosted({ post, sender_name }) {
+    // Drop system events (join/leave/etc.) unless this stack opted in via
+    // MATTERMOST_ALLOW_SYSTEM_EVENTS. Checked before anything else so a
+    // housekeeping post never starts the typing indicator or wakes the agent.
+    if (isSuppressedSystemPost(post.type, SYSTEM_EVENT_ALLOWLIST)) {
+      console.error(`[mattermost-channel] dropping system post ${post.id} (${post.type})`)
+      return
+    }
+
     // Sender gating
     if (!isAllowed(post.user_id)) return
 
@@ -518,12 +741,42 @@ mmClient = new MattermostClient({
     // Hermes, OpenCode, Codex, etc.). Otherwise emit the Claude-Code-native
     // channel notification.
     if (INJECT_TARGET) {
-      enqueueInject(buildMattermostWrapper(post, sender_name), post.id)
+      // Messages starting with "!" are direct TUI commands (no wrapper, no
+      // /queue, sent immediately so they can interrupt a running turn). A bare
+      // "!" is a graceful stop (Escape). Everything else is normal chat.
+      const inbound = classifyInbound(post.message)
+      if (inbound.mode === 'chat') {
+        // Download all attachments and append their local paths. Images get the
+        // vision-helper treatment; other files are just made available on disk
+        // for the agent to open with its own tools (no-op when FILE_DIR unset).
+        let message = post.message
+        if (FILE_DIR) {
+          message = composeInboundContent(message, await downloadPostAttachments(post))
+        }
+        // Standing handler instruction (no-op when unset). singleLine keeps the
+        // payload on one visual line so the trailing Enter still submits.
+        message = applyInboundPrefix(message, INBOUND_PREFIX, { singleLine: true })
+        enqueueInject(buildMattermostWrapper({ ...post, message }, sender_name), post.id)
+      } else {
+        // A command won't produce a chat reply, so don't leave "typing…" up.
+        stopTyping(post.channel_id)
+        await sendDirectCommand(inbound.mode === 'stop' ? '' : inbound.cmd, post.id)
+      }
     } else {
+      // Same attachment handling as the inject path (no-op when FILE_DIR is
+      // unset): download to FILE_DIR and append [image:]/[file:] paths, so an
+      // image-only post doesn't arrive as an empty channel event. Claude Code
+      // views the downloaded image directly via its Read tool.
+      let content = post.message
+      if (FILE_DIR) {
+        content = composeInboundContent(content, await downloadPostAttachments(post))
+      }
+      // Standing handler instruction (no-op when unset).
+      content = applyInboundPrefix(content, INBOUND_PREFIX)
       await mcp.notification({
         method: 'notifications/claude/channel',
         params: {
-          content: post.message,
+          content,
           meta: {
             channel_id: post.channel_id,
             post_id: post.id,
@@ -547,6 +800,9 @@ mmClient = new MattermostClient({
       )
     } else {
       console.error('[mattermost-channel] inbound mode: notifications/claude/channel')
+    }
+    if (INBOUND_PREFIX.trim()) {
+      console.error(`[mattermost-channel] inbound prefix active: ${JSON.stringify(INBOUND_PREFIX)}`)
     }
   },
 

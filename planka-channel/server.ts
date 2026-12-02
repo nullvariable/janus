@@ -354,6 +354,10 @@ function tmux(args: string[]): { code: number; stderr: string } {
 }
 
 async function dispatchOne(): Promise<boolean> {
+  // Piggybacked sweep: abandon in_flight locks whose agent never completed
+  // (crash/OOM/forgotten events.complete) so the card can't deadlock until
+  // the next server restart.
+  queue.sweepStaleInFlight()
   if (!queue.pushAllowed(THROTTLE_MS)) return false
   const ready = queue.listReady()
   if (ready.length === 0) return false
