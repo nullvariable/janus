@@ -57,6 +57,8 @@ interface MattermostClientOpts {
   // recorded position are fetched and delivered — so posts made while the
   // connection was down are not lost.
   stateFile?: string
+  // Optional verified tailnet CONNECT proxy (Bun >= 1.3.6).
+  proxy?: string
 }
 
 interface LastSeen {
@@ -65,6 +67,7 @@ interface LastSeen {
 }
 
 export class MattermostClient {
+  private proxy?: string
   private url: string
   private token: string
   private channelId: string
@@ -91,6 +94,7 @@ export class MattermostClient {
   private static readonly DELIVERED_MAX = 500
 
   constructor(opts: MattermostClientOpts) {
+    this.proxy = opts.proxy
     this.url = opts.url.replace(/\/+$/, '')
     this.token = opts.token
     this.channelId = opts.channelId
@@ -103,10 +107,16 @@ export class MattermostClient {
     this.stateFile = opts.stateFile
   }
 
+  private fetch(url: string, options?: RequestInit): Promise<Response> {
+    return this.proxy
+      ? fetch(url, { ...options, proxy: this.proxy, redirect: 'error' })
+      : fetch(url, options)
+  }
+
   /** Fetch the bot's own user ID to filter echo messages. */
   async fetchBotUserId(): Promise<string> {
     const url = `${this.url}/api/v4/users/me`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       headers: { Authorization: `Bearer ${this.token}` },
     })
     if (!res.ok) {
@@ -141,7 +151,7 @@ export class MattermostClient {
   /** Post a message to a Mattermost channel. */
   async postMessage(channelId: string, message: string): Promise<void> {
     const url = `${this.url}/api/v4/posts`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -160,7 +170,7 @@ export class MattermostClient {
   async addReaction(postId: string, emojiName: string): Promise<void> {
     if (!this.botUserId) await this.fetchBotUserId()
     const url = `${this.url}/api/v4/reactions`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -182,7 +192,7 @@ export class MattermostClient {
   /** Fetch metadata (name, extension, mime_type) for a file attachment. */
   async getFileInfo(fileId: string): Promise<MattermostFileInfo> {
     const url = `${this.url}/api/v4/files/${fileId}/info`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       headers: { Authorization: `Bearer ${this.token}` },
     })
     if (!res.ok) {
@@ -196,7 +206,7 @@ export class MattermostClient {
   /** Download a file attachment's bytes to a local path. Returns bytes written. */
   async downloadFile(fileId: string, destPath: string): Promise<number> {
     const url = `${this.url}/api/v4/files/${fileId}`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       headers: { Authorization: `Bearer ${this.token}` },
     })
     if (!res.ok) {
@@ -213,7 +223,7 @@ export class MattermostClient {
   async getChannelPosts(channelId: string, perPage = 50): Promise<MattermostPost[]> {
     const n = Math.min(Math.max(Math.floor(perPage) || 50, 1), 200)
     const url = `${this.url}/api/v4/channels/${channelId}/posts?per_page=${n}`
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${this.token}` } })
+    const res = await this.fetch(url, { headers: { Authorization: `Bearer ${this.token}` } })
     if (!res.ok) {
       const body = await res.text()
       void captureApiError(url, res.status, body, { endpoint: 'channels/posts', channel_id: channelId })
@@ -228,7 +238,7 @@ export class MattermostClient {
   async getTeamId(channelId: string): Promise<string> {
     if (this.teamIdCache) return this.teamIdCache
     const url = `${this.url}/api/v4/channels/${channelId}`
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${this.token}` } })
+    const res = await this.fetch(url, { headers: { Authorization: `Bearer ${this.token}` } })
     if (!res.ok) {
       const body = await res.text()
       void captureApiError(url, res.status, body, { endpoint: 'channels', channel_id: channelId })
@@ -243,7 +253,7 @@ export class MattermostClient {
   async searchChannelPosts(channelId: string, terms: string): Promise<MattermostPost[]> {
     const teamId = await this.getTeamId(channelId)
     const url = `${this.url}/api/v4/teams/${teamId}/posts/search`
-    const res = await fetch(url, {
+    const res = await this.fetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ terms, is_or_search: false }),
@@ -262,7 +272,7 @@ export class MattermostClient {
     const ids = [...new Set(userIds.filter(Boolean))]
     if (ids.length === 0) return {}
     try {
-      const res = await fetch(`${this.url}/api/v4/users/ids`, {
+      const res = await this.fetch(`${this.url}/api/v4/users/ids`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(ids),
@@ -279,7 +289,7 @@ export class MattermostClient {
   async sendTyping(channelId: string): Promise<void> {
     if (!this.botUserId) return
     try {
-      await fetch(`${this.url}/api/v4/users/${this.botUserId}/typing`, {
+      await this.fetch(`${this.url}/api/v4/users/${this.botUserId}/typing`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.token}`,
@@ -294,7 +304,7 @@ export class MattermostClient {
 
   private openWebSocket(): void {
     const wsUrl = this.url.replace(/^http/, 'ws') + '/api/v4/websocket'
-    const ws = new WebSocket(wsUrl)
+    const ws = this.proxy ? new WebSocket(wsUrl, { proxy: this.proxy }) : new WebSocket(wsUrl)
     this.ws = ws
 
     // Runs exactly once per socket whether the loss came from a real close
