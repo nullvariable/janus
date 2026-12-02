@@ -156,6 +156,52 @@ test('child lifecycle uses isolated flags, secret file, startup failure cleanup 
   } finally { process.env.PATH = previousPath; await rm(dir, { recursive: true, force: true }) }
 }, 10000)
 
+test('fresh state tolerates reset failure before up; persisted state makes reset failure fatal', async () => {
+  const { startNode } = await import('./tailscale-runtime')
+  const { chmod, mkdir, readdir } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(import.meta.dir, '.tsnet-test-'))
+  const bin = join(dir, 'bin'), stateDir = join(dir, 'state'), commands = join(dir, 'commands.json')
+  await mkdir(bin)
+  await Bun.write(commands, '[]')
+  await Bun.write(join(bin, 'tailscaled'), `#!${process.execPath}
+const args = process.argv.slice(2);
+const socket = args.find(x => x.startsWith('--socket=')).slice(9);
+const state = args.find(x => x.startsWith('--state=')).slice(8);
+const joined = await Bun.file(state).exists();
+// The daemon can create state before LocalAPI becomes ready, even before joining.
+if (!joined) await Bun.write(state, '{}');
+const server = Bun.serve({unix: socket, fetch() { return Response.json({BackendState: joined ? 'Running' : 'NeedsLogin'}) }});
+process.on('SIGTERM', () => {server.stop(true); process.exit(0)});
+`)
+  await Bun.write(join(bin, 'tailscale'), `#!${process.execPath}
+const args = process.argv.slice(2);
+const command = args[1];
+const commands = ${JSON.stringify(commands)};
+await Bun.write(commands, JSON.stringify([...(await Bun.file(commands).json()), command]));
+if (command === 'serve') { console.error('netMap is nil'); process.exit(1); }
+if (command === 'up') await Bun.write(${JSON.stringify(join(stateDir, 'tailscaled.state'))}, JSON.stringify({joined: true}));
+`)
+  await chmod(join(bin, 'tailscaled'), 0o700); await chmod(join(bin, 'tailscale'), 0o700)
+  const previousPath = process.env.PATH
+  process.env.PATH = bin + ':' + previousPath
+  const config = { authKey: 'tskey-auth-PLACEHOLDER', allow: ['*'], hostname: 'fixture-bridge', stateDir }
+  try {
+    const node = await startNode(config)
+    try {
+      expect(await Bun.file(commands).json()).toEqual(['serve', 'up'])
+      expect(await Bun.file(join(stateDir, 'tailscaled.state')).json()).toEqual({ joined: true })
+      // The fresh-state exception must never apply to enabling Serve itself.
+      await expect(node.serve(8443, 12345)).rejects.toThrow('command failed')
+    } finally { await node.close() }
+    await Bun.write(commands, '[]')
+    await expect(startNode(config)).rejects.toThrow('command failed')
+    expect(await Bun.file(commands).json()).toEqual(['serve'])
+    const files = await readdir(stateDir)
+    expect(files).not.toContain('owner.lock')
+    expect(files.some(x => x.startsWith('join-'))).toBe(false)
+  } finally { process.env.PATH = previousPath; await rm(dir, { recursive: true, force: true }) }
+}, 10000)
+
 test('service startup rejects HTTP and identity mismatch before creating a proxy', async () => {
   const local = async () => ({ Peer: { fixture: { DNSName: 'mm-device.example.invalid.', TailscaleIPs: ['100.64.0.10'] } } })
   const neverDial = async () => { throw new Error('must not dial') }

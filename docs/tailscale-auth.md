@@ -111,7 +111,13 @@ avoid logging credentials, control-plane login URLs, or topology; failures have
 sanitized application diagnostics. Log uploads are disabled for this child.
 
 After LocalAPI readiness, the server clears saved Serve/Funnel configuration
-using `tailscale --socket=<socket> serve reset`, then joins:
+using `tailscale --socket=<socket> serve reset`, then joins. Reset failure is
+tolerated only if `tailscaled.state` was absent before launching the child: a
+fresh node has no persisted routes and reset may fail because it has no network
+map yet. If that state file already existed, reset failure is fatal, preserving
+stale-route cleanup on restart (even if a prior join was incomplete).
+
+The join command is:
 
 ```text
 tailscale --socket=<socket> up \
@@ -142,7 +148,8 @@ tailscale --socket=<socket> serve --bg --https=<listen-port> http://127.0.0.1:<b
 ```
 
 Enable tailnet HTTPS/certificate provisioning and ACL access to that port before
-starting. Serve startup failure is fatal; there is no public HTTP fallback or
+starting. Enabling Serve with `serve --bg` always fails startup on error; only
+the pre-join reset has the fresh-state exception above. There is no public HTTP fallback or
 Funnel activation. Clients connect using the child's actual MagicDNS name and
 `/mcp`, not the local backend port. The backend begins serving after Mattermost
 startup succeeds. Stdio and remote MCP sessions share tool handlers, configured

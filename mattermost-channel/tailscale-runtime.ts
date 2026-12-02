@@ -1,4 +1,4 @@
-import { mkdir, chmod, mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdir, chmod, mkdtemp, writeFile, rm, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:http'
 import { connect, isIP } from 'node:net'
@@ -165,7 +165,14 @@ export async function startNode(config: TsnetConfig): Promise<NodeRuntime> {
     await rm(lock, { recursive: true, force: true })
   }
   try {
-    child = Bun.spawn(['tailscaled', '--tun=userspace-networking', `--state=${join(stateDir, 'tailscaled.state')}`,
+    const stateFile = join(stateDir, 'tailscaled.state')
+    // Check before tailscaled can create state. Existing state is always treated
+    // conservatively, even if a previous join may not have completed.
+    const freshState = await stat(stateFile).then(() => false, error => {
+      if (error.code === 'ENOENT') return true
+      throw error
+    })
+    child = Bun.spawn(['tailscaled', '--tun=userspace-networking', `--state=${stateFile}`,
       `--statedir=${stateDir}`, `--socket=${socket}`, '--port=0', '--no-logs-no-support'], { env, stdout: 'ignore', stderr: 'ignore' })
     const local = localAPI(socket)
     let ready = false
@@ -176,7 +183,12 @@ export async function startNode(config: TsnetConfig): Promise<NodeRuntime> {
     }
     if (!ready) throw new Error('Child tailscaled LocalAPI did not become ready')
     // Clear persisted Serve/Funnel routes before issuing up or exposing our listener.
-    await command(['serve', 'reset'])
+    try { await command(['serve', 'reset']) }
+    catch (error) {
+      if (!freshState) throw error
+      // A never-joined node has no persisted routes and may have no netMap yet.
+      log('[tsnet] Serve reset failed with no prior tailscaled state; proceeding to join')
+    }
     const keyDir = await mkdtemp(join(stateDir, 'join-'))
     try {
       const keyFile = join(keyDir, 'authkey')
