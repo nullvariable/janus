@@ -13,7 +13,8 @@ export interface TsnetConfig {
 const prefix = 'MATTERMOST_TSNET_'
 const names = ['AUTHKEY', 'LISTEN', 'ALLOW', 'HOSTNAME', 'STATE_DIR', 'EXPECT_MM_DEVICE', 'CONTROL_URL']
 export const hostname = (value: string) => value.toLowerCase().replace(/\.$/, '')
-const validHost = (value: string) => /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(value)
+const validHost = (value: string) => value.length <= 253 && value.split('.').every(label =>
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
 
 export function parseAllow(value: string): string[] {
   const rules = value.split(',').map(x => x.trim())

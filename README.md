@@ -73,6 +73,25 @@ docker compose up -d
 
 Defaults assume your agent source projects live under `~/projects/` and your Obsidian vaults under `~/vaults/`. Every host path is overridable — see `docker-compose.yml` for the full env-var-driven list.
 
+## Optional Mattermost Tailscale authentication
+
+The TypeScript `mattermost-channel` server can expose its existing MCP tools over
+Tailscale HTTPS with WhoIs allowlisting, and independently verify the Mattermost
+tailnet device before routing REST/WSS through an isolated child node. Stdio stays
+available; leaving all TSNET variables unset preserves the default path. See
+[the locked contract and deployment guide](docs/tailscale-auth.md) for prerequisites,
+identity grammar, loopback trust assumptions and limitations.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `MATTERMOST_TSNET_AUTHKEY` | unset | Required enrollment key for either half; use deployment secrets. |
+| `MATTERMOST_TSNET_LISTEN` | unset | Enable tailnet MCP HTTPS on `:<port>`, e.g. `:8443`. |
+| `MATTERMOST_TSNET_ALLOW` | unset | Required inbound OR allowlist: `user:`, `tag:`, `device:`, or explicit `*`. |
+| `MATTERMOST_TSNET_HOSTNAME` | `mattermost-mcp-<channel ID first 8 chars>` | Child node hostname. |
+| `MATTERMOST_TSNET_STATE_DIR` | `<effective MATTERMOST_STATE_DIR>/tsnet` | Private persistent state; one process per directory. |
+| `MATTERMOST_TSNET_EXPECT_MM_DEVICE` | unset | Enable outbound verification of WhoIs device hostname; requires HTTPS Mattermost. |
+| `MATTERMOST_TSNET_CONTROL_URL` | unset | Optional HTTP(S) control-plane override. |
+
 ## Adding a new agent
 
 ### As a Claude Code agent

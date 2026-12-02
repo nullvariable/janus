@@ -722,6 +722,10 @@ if (tsnet) {
     void tsnet.close().finally(() => process.exit(0))
   })
   process.once('beforeExit', () => { void tsnet.close() })
+  for (const event of ['uncaughtException', 'unhandledRejection'] as const) process.once(event, () => {
+    console.error('[mattermost-channel] fatal error; closing tailnet runtime')
+    void tsnet.close().finally(() => process.exit(1))
+  })
 }
 await mcp.connect(new StdioServerTransport())
 

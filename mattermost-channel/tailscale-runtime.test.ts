@@ -123,3 +123,53 @@ test('verified proxy carries HTTPS and WSS while preserving TLS hostname checks'
     expect(checks).toBeGreaterThanOrEqual(5)
   } finally { proxy.close(); backend.stop(true); await rm(dir, { recursive: true, force: true }) }
 }, 10000)
+
+test('child lifecycle uses isolated flags, secret file, startup failure cleanup and exclusive state', async () => {
+  const { startNode } = await import('./tailscale-runtime')
+  const { chmod, mkdir, readdir } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(import.meta.dir, '.tsnet-test-'))
+  const bin = join(dir, 'bin'), stateDir = join(dir, 'state')
+  await mkdir(bin)
+  // Fake executables exercise real spawn/cleanup without joining any network.
+  await Bun.write(join(bin, 'tailscaled'), `#!${process.execPath}\nconst args = process.argv.slice(2);\nconst socket = args.find(x => x.startsWith('--socket=')).slice(9);\nawait Bun.write(${JSON.stringify(join(dir, 'daemon-args.json'))}, JSON.stringify(args));\nconst server = Bun.serve({unix: socket, fetch() { return Response.json({BackendState:'Running'}) }});\nprocess.on('SIGTERM', () => {server.stop(true); process.exit(0)});\n`)
+  await Bun.write(join(bin, 'tailscale'), `#!${process.execPath}\nconst args = process.argv.slice(2);\nif (args.includes('up')) {\n const file = args.find(x => x.startsWith('--auth-key=file:')).slice(16);\n if ((await Bun.file(file).text()) !== 'tskey-auth-PLACEHOLDER') process.exit(2);\n}\nif (await Bun.file(${JSON.stringify(join(dir, 'fail'))}).exists()) process.exit(1);\n`)
+  await chmod(join(bin, 'tailscaled'), 0o700); await chmod(join(bin, 'tailscale'), 0o700)
+  const previousPath = process.env.PATH
+  process.env.PATH = bin + ':' + previousPath
+  const config = { authKey: 'tskey-auth-PLACEHOLDER', allow: ['*'], hostname: 'fixture-bridge', stateDir }
+  try {
+    const node = await startNode(config)
+    try {
+      await expect(startNode(config)).rejects.toThrow()
+      await node.serve(8443, 12345)
+      const args = await Bun.file(join(dir, 'daemon-args.json')).json()
+      expect(args).toContain('--tun=userspace-networking')
+      expect(args).toContain(`--state=${join(stateDir, 'tailscaled.state')}`)
+      expect(JSON.stringify(args)).not.toContain('tskey-')
+      expect((await readdir(stateDir)).some(x => x.startsWith('join-'))).toBe(false)
+    } finally { await node.close() }
+    expect(await Bun.file(join(stateDir, 'owner.lock')).exists()).toBe(false)
+    await Bun.write(join(dir, 'fail'), '1')
+    await expect(startNode(config)).rejects.toThrow('command failed')
+    expect((await readdir(stateDir)).includes('owner.lock')).toBe(false)
+    expect((await readdir(stateDir)).some(x => x.startsWith('join-'))).toBe(false)
+  } finally { process.env.PATH = previousPath; await rm(dir, { recursive: true, force: true }) }
+}, 10000)
+
+test('service startup rejects HTTP and identity mismatch before creating a proxy', async () => {
+  const local = async () => ({ Peer: { fixture: { DNSName: 'mm-device.example.invalid.', TailscaleIPs: ['100.64.0.10'] } } })
+  const neverDial = async () => { throw new Error('must not dial') }
+  await expect(serviceProxy('http://mm-device', 'mm-device', local, async () => identity, neverDial, () => {})).rejects.toThrow('HTTPS')
+  await expect(serviceProxy('https://mm-device', 'wrong-device', local, async () => identity, neverDial, () => {})).rejects.toThrow('verification failed')
+})
+
+test('LocalAPI dial refuses direct-network fallback and malformed destinations', async () => {
+  const dir = await mkdtemp(join(import.meta.dir, '.tsnet-test-'))
+  const socket = join(dir, 'api.sock')
+  const server = createServer(client => client.once('data', () => client.end('HTTP/1.1 200 OK\r\nDial-Self: true\r\nContent-Length: 0\r\n\r\n')))
+  await new Promise<void>(resolve => server.listen(socket, resolve))
+  try {
+    await expect(dial(socket, '100.64.0.10', 443)).rejects.toThrow()
+    await expect(dial(socket, 'host\r\nInjected: value', 443)).rejects.toThrow()
+  } finally { server.close(); await rm(dir, { recursive: true, force: true }) }
+})

@@ -175,7 +175,7 @@ export async function startNode(config: TsnetConfig): Promise<NodeRuntime> {
       await Bun.sleep(100)
     }
     if (!ready) throw new Error('Child tailscaled LocalAPI did not become ready')
-    // Clear persisted Serve/Funnel routes before bringing the node online.
+    // Clear persisted Serve/Funnel routes before issuing up or exposing our listener.
     await command(['serve', 'reset'])
     const keyDir = await mkdtemp(join(stateDir, 'join-'))
     try {
