@@ -112,3 +112,17 @@ export function nextCronTick(spec: CronSpec, from: Date): Date {
 export function cronSearchSeed(nowMs: number): Date {
   return new Date(Math.round(nowMs / 60_000) * 60_000)
 }
+
+// How early (ms) a timer may fire and still be treated as the real tick.
+// cronSearchSeed collapses sub-minute drift, but WSL/Hyper-V clock instability
+// can wake a setTimeout *minutes* early. Firing then re-selects the same cron
+// minute on reschedule and emits a duplicate (observed 2026-06-19: create-content
+// fired 04:49 / 04:59 / 05:00, each early wake re-arming for the same 05:00 tick).
+// Anything earlier than this grace should re-arm instead of fire.
+export const EARLY_FIRE_GRACE_MS = 5_000
+
+// True when a woken timer is firing too early to be its scheduled tick — the
+// caller should re-arm for the remaining time rather than fire and reschedule.
+export function firedEarly(nextAtMs: number, nowMs: number, graceMs = EARLY_FIRE_GRACE_MS): boolean {
+  return nextAtMs - nowMs > graceMs
+}

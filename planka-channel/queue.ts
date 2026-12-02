@@ -86,6 +86,10 @@ const DEFAULT_PUSH_DELAY_MS = Number(
   process.env.PLANKA_PUSH_DELAY_MS ?? process.env.PLANKA_DEBOUNCE_MS ?? '60000',
 )
 
+const DEFAULT_INFLIGHT_TIMEOUT_MS = Number(
+  process.env.PLANKA_CHANNEL_INFLIGHT_TIMEOUT_MS ?? String(15 * 60_000),
+)
+
 export class Queue {
   private dir: string
   private statePath: string
@@ -94,6 +98,7 @@ export class Queue {
   private state: QueueState
   private pending: PendingBundle[] = []
   private pushDelayMs: number
+  private inflightTimeoutMs: number
 
   /**
    * `instanceName` is the per-agent state-dir label. For single-board agents,
@@ -101,13 +106,19 @@ export class Queue {
    * For multi-board agents (one agent watching several boards), pass a short
    * agent label so all boards share one state file.
    */
-  constructor(stateDir: string, instanceName: string, pushDelayMs = DEFAULT_PUSH_DELAY_MS) {
+  constructor(
+    stateDir: string,
+    instanceName: string,
+    pushDelayMs = DEFAULT_PUSH_DELAY_MS,
+    inflightTimeoutMs = DEFAULT_INFLIGHT_TIMEOUT_MS,
+  ) {
     this.dir = join(stateDir, instanceName)
     mkdirSync(this.dir, { recursive: true })
     this.statePath = join(this.dir, 'state.json')
     this.queuePath = join(this.dir, 'queue.jsonl')
     this.auditPath = join(this.dir, 'audit.jsonl')
     this.pushDelayMs = pushDelayMs
+    this.inflightTimeoutMs = inflightTimeoutMs
     this.state = this.loadState()
     this.clearStaleInFlight()
   }
@@ -169,6 +180,90 @@ export class Queue {
       console.error(`[planka-channel] cleared ${cleared} stale in_flight lock(s) on boot`)
       this.saveState()
     }
+  }
+
+  /**
+   * Abandon in_flight locks whose bundle was pushed more than
+   * inflightTimeoutMs ago and never completed (agent crash, harness OOM,
+   * forgotten events.complete). Same trade-off as the boot clear: dropping
+   * the stuck bundle beats deadlocking the card until a restart. The
+   * abandoned bundle's notifications are marked processed (no re-push;
+   * agents recover context via Planka's notification list), and
+   * last_stop_at is advanced so the throttle gate — which otherwise waits
+   * for a Stop from the very agent that died — can reopen.
+   *
+   * Called by the dispatcher on every tick; cheap when nothing is in flight.
+   * Returns the number of locks abandoned.
+   */
+  sweepStaleInFlight(now = Date.now()): number {
+    let abandoned = 0
+    for (const cardId of Object.keys(this.state.processed_actions)) {
+      const s = this.state.processed_actions[cardId]
+      if (!s.in_flight) continue
+      // claim() stores "bundle_id:description"; markPushed stores bare id.
+      const bundleId = s.in_flight.split(':')[0]
+      const b = this.pending.find((x) => x.bundle_id === bundleId)
+
+      if (!b) {
+        // Lock with no pending bundle — unrecoverable, clear immediately.
+        s.in_flight = null
+        abandoned++
+        this.appendAudit({
+          priority: 'none',
+          board_id: null,
+          card_id: cardId,
+          card_url: null,
+          bundle_id: bundleId,
+          event_count: 0,
+          notification_ids: [],
+          types: [],
+          outcome: 'abandoned',
+          note: 'in_flight lock had no pending bundle',
+        })
+        console.error(`[planka-channel] abandoned orphan in_flight lock card=${cardId} bundle=${bundleId}`)
+        continue
+      }
+
+      if (b.pushed_at === null || now - b.pushed_at <= this.inflightTimeoutMs) continue
+
+      for (const e of b.events) {
+        if (e.notification_id && !this.state.processed_notifications.includes(e.notification_id)) {
+          this.state.processed_notifications.push(e.notification_id)
+        }
+      }
+      s.in_flight = null
+      const idx = this.pending.indexOf(b)
+      if (idx >= 0) this.pending.splice(idx, 1)
+      abandoned++
+      const ageMin = Math.round((now - b.pushed_at) / 60_000)
+      this.appendAudit({
+        priority: 'none',
+        board_id: b.board_id,
+        card_id: b.card_id,
+        card_url: b.card_url,
+        bundle_id: b.bundle_id,
+        event_count: b.events.length,
+        notification_ids: b.events.map((e) => e.notification_id).filter(Boolean),
+        types: b.events.map((e) => e.type),
+        outcome: 'abandoned',
+        note: `auto-abandoned by in_flight sweep after ${ageMin}m without events.complete`,
+      })
+      console.error(
+        `[planka-channel] abandoned stale in_flight bundle=${b.bundle_id} card=${b.card_id ?? '?'} age=${ageMin}m`,
+      )
+    }
+
+    if (abandoned > 0) {
+      // Synthetic stop: the crashed agent will never fire one, and the
+      // throttle gate requires a Stop at/after last_push_at to reopen.
+      this.state.last_stop_at = Math.max(this.state.last_stop_at ?? 0, now)
+      this.saveState()
+    }
+    return abandoned
+  }
+
+  private appendAudit(row: Record<string, unknown>): void {
+    appendFileSync(this.auditPath, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n')
   }
 
   /**

@@ -127,6 +127,36 @@ All env vars on the `mattermost-channel` MCP server, defaults shown:
 | `MATTERMOST_INJECT_MAX_WAIT_MS` | `300000` (5 min) | Drop a queued message if the pane never becomes idle within this window (only active when prefix is empty). |
 | `MATTERMOST_INJECT_POST_KEY_DELAY_MS` | `3000` | Wait after sending the message before re-polling/looking for idle, so we don't catch the just-sent prompt and immediately re-fire. Also serves as the per-message pacing when the prefix path is active. |
 | `MATTERMOST_INJECT_ENTER_GAP_MS` | `200` | Pause between the content `send-keys` call and the trailing `send-keys Enter` call. Must be >50ms to clear Hermes Ink's paste-flush debouncer; if the gap is shorter, the Enter is absorbed into the paste buffer and stripped via `stripTrailingPasteNewlines`. Increase to ~500ms if observing intermittent failed submits on slow systems. |
+| `MATTERMOST_FILE_DIR` | (unset) | Opt-in attachment support. When set, **every** attachment on an inbound post is downloaded here (`GET /api/v4/files/{id}`) and its local path is appended to the injected message: images as `[image: …]` (so the runtime's vision path — e.g. Hermes `auxiliary.vision` + `image_input_mode: text` — auto-analyzes them), all other files as `[file: …]` (available on disk for the agent to open with its own tools: `read_file`, transcription, shell, etc.). Point it at a **non-vault workdir path** so downloads don't sync to the user's devices. Unset → attachments ignored (prior behaviour). `MATTERMOST_IMAGE_DIR` is honoured as a legacy alias. |
+| `MATTERMOST_FILE_MAX_AGE_MS` | `86400000` (24h) | Downloaded files older than this are pruned from `MATTERMOST_FILE_DIR` on the next download, so it doesn't grow unbounded. (`MATTERMOST_IMAGE_MAX_AGE_MS` legacy alias.) |
+| `MATTERMOST_INBOUND_PREFIX` | (unset) | Standing handler instruction prepended to the body of every inbound post, in both delivery modes. Meant for single-purpose channels with exactly one correct response shape; keep it to a sentence that names the handler. Unset → byte-identical to prior behaviour. |
+| `MATTERMOST_ALLOW_SYSTEM_EVENTS` | (unset) | System posts (join/leave, header changed, …) are dropped by default. `all` forwards every one; a comma list of types (e.g. `system_join_channel,system_leave_channel`) forwards only those. |
+| `MATTERMOST_PING_INTERVAL_MS` | `30000` | Websocket keepalive interval. If a ping gets no frame back by the next tick, the socket is declared half-dead and reconnected. `0` disables. |
+
+## Direct commands (`!` prefix)
+
+Inbound messages that start with `!` are routed as **direct TUI commands** instead
+of chat, in tmux-inject mode only (`MATTERMOST_INJECT_TARGET` set — i.e. Hermes
+agents such as `links`). They bypass **both** the `<channel …>` wrapper and
+the `/queue ` prefix and are sent to the pane **immediately** (not through the
+serialized inject queue), so they can interrupt a running turn.
+
+| From Mattermost | Sent to the pane | Use |
+|---|---|---|
+| `!/clear` (or `! /clear`) | `/clear` + Enter | run any TUI slash command (`/clear`, `/compact`, `/history`, …) |
+| `!` (nothing after) | `Escape` | graceful stop — interrupt the current turn / cancel a modal |
+| `hello` | `/queue <channel …>hello</channel>` + Enter | normal chat (unchanged) |
+
+Notes:
+- The classifier is the pure function `classifyInbound()` in
+  `mattermost-channel/inbound.ts` (unit-tested in `inbound.test.ts`); the sender is
+  `sendDirectCommand()` in `server.ts`. Per-`post_id` dedup and the WSL2
+  `MATTERMOST_INJECT_ENTER_GAP_MS` submit-gap both still apply.
+- Because there's no `/queue`, a `!` command lands mid-turn and interrupts — that's
+  the point ("stop things").
+- Some commands confirm first: `!/clear` opens Hermes's "Clear the current session?"
+  prompt. Confirm from the phone with `!Y` (Hermes's Y/N quick key) or cancel with a
+  bare `!` (Escape).
 
 ## Caveats and gotchas
 
@@ -147,3 +177,28 @@ To bridge OpenCode or Codex (or any future TUI agent):
 4. **Wire it in `agents/<name>/...`.** Configure the runtime's MCP block with `MATTERMOST_INJECT_TARGET`, register the hook in the runtime's config file, and set `KIND[<name>]=<runtime>` in `entrypoint.sh` so the launcher uses the right binary.
 
 Steps 1, 3, and 4 take an afternoon of iteration. The MCP server itself doesn't change — the inject path is uniform across runtimes.
+
+## Connection resilience
+
+The websocket client (`mattermost-channel/mattermost.ts`) assumes the connection
+will drop silently and recovers on its own:
+
+- **Keepalive.** An application-level `ping` goes out every
+  `MATTERMOST_PING_INTERVAL_MS`. Any inbound frame counts as proof of life. If a
+  whole interval passes with nothing back, the socket is torn down and reconnected,
+  which catches a Mattermost restart that never delivered a TCP reset to the client.
+- **Backoff.** Reconnects start at 1s and double up to 30s, resetting on a
+  successful open. One loss handler runs per socket, so a real `close` and a
+  keepalive timeout can't schedule two reconnects for the same socket.
+- **Backfill.** The id and `create_at` of the last delivered post are saved to
+  `$MATTERMOST_STATE_DIR/last-seen-<channel_id>.json`. On every (re)connect the
+  client fetches the channel's 50 most recent posts and delivers anything newer than
+  that position, oldest first. Live posts that arrive while the backfill is running
+  are held back and flushed afterwards so ordering is preserved. The first run after
+  a fresh install only records the current position; it doesn't replay history.
+- **De-dupe.** Backfilled and live posts both go through one `deliver()` function
+  that drops ids already delivered by this process. A separate cross-process guard
+  (an `O_EXCL` marker file per `post_id`) covers runtimes that spawn more than one
+  MCP server process for the same channel, so a post is injected into the pane only
+  once.
+

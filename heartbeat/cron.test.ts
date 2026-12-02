@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { parseCron, nextCronTick, cronSearchSeed } from './cron.js'
+import { parseCron, nextCronTick, cronSearchSeed, firedEarly, EARLY_FIRE_GRACE_MS } from './cron.js'
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 const MIN_MS = 60_000
@@ -50,4 +50,39 @@ test('every-minute cron is not skipped by the rounded seed', () => {
   const t = new Date(2026, 5, 1, 4, 0, 0, 0).getTime()
   const next = nextCronTick(everyMinute, cronSearchSeed(t + 40)) // fired 0.04s late
   expect(next.getTime()).toBe(t + MIN_MS) // 04:01, not 04:02
+})
+
+// --- firedEarly: defend against multi-minute early wakes (WSL clock jumps) ---
+
+// 2026-06-19 05:00 local — the create-content target that triple-fired.
+const createContentTarget = new Date(2026, 5, 19, 5, 0, 0, 0).getTime()
+
+test('firedEarly: minutes-early wake is flagged (re-arm, do not fire)', () => {
+  expect(firedEarly(createContentTarget, createContentTarget - 11 * MIN_MS)).toBe(true)
+  expect(firedEarly(createContentTarget, createContentTarget - 53_000)).toBe(true)
+})
+
+test('firedEarly: sub-grace early, on-time, and late all fire', () => {
+  expect(firedEarly(createContentTarget, createContentTarget - 200)).toBe(false) // 0.2s early
+  expect(firedEarly(createContentTarget, createContentTarget)).toBe(false) // on time
+  expect(firedEarly(createContentTarget, createContentTarget + 30_000)).toBe(false) // late
+})
+
+test('firedEarly: boundary at exactly the grace does not re-arm', () => {
+  expect(firedEarly(createContentTarget, createContentTarget - EARLY_FIRE_GRACE_MS)).toBe(false)
+  expect(firedEarly(createContentTarget, createContentTarget - EARLY_FIRE_GRACE_MS - 1)).toBe(true)
+})
+
+// The real-world regression: a clock jump woke the timer at 04:49 and 04:59
+// before the 05:00 tick. With the re-arm guard only the on-time wake fires once;
+// without it, all three wakes fired (the bug the marketing agent reported).
+test('early wakes re-arm so the cron tick fires exactly once', () => {
+  const wakeups = [
+    createContentTarget - 11 * MIN_MS, // 04:49
+    createContentTarget - 53_000, // 04:59
+    createContentTarget + 1_000, // 05:00:01
+  ]
+  const fires = wakeups.filter((now) => !firedEarly(createContentTarget, now)).length
+  expect(fires).toBe(1)
+  expect(wakeups.length).toBe(3) // old logic fired on all three
 })

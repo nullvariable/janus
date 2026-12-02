@@ -59,6 +59,10 @@ Two auth modes are supported:
 
 If you authenticate as a SHARED admin user but need event-filtering scoped to a different bot identity, set `PLANKA_BOT_USER_ID` to override what `/api/users/me` returns.
 
+### Stale in-flight recovery
+
+If an agent dies mid-bundle (crash, OOM, forgotten `events.complete`), the dispatcher's per-tick sweep auto-abandons the card's `in_flight` lock after `PLANKA_CHANNEL_INFLIGHT_TIMEOUT_MS` (default 15 min): the stuck bundle is dropped with an `outcome: "abandoned"` audit row, its notifications are marked processed (no re-push — agents recover context via Planka's notification list), and a synthetic Stop reopens the throttle gate so the next bundle can dispatch without a server restart. The boot-time clear still handles locks that survive a restart.
+
 ## Webhook registration in Planka
 
 Each agent needs one webhook configured in Planka pointing at this server. Either via the Planka UI or `POST /api/webhooks` with:
