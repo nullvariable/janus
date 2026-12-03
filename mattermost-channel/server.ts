@@ -68,6 +68,11 @@ if (!MATTERMOST_URL || !MATTERMOST_BOT_TOKEN || !MATTERMOST_CHANNEL_ID) {
   process.exit(1)
 }
 
+// Keep the optional feature and its dependencies entirely off the default path.
+const tsnetConfig = Object.keys(process.env).some(key => key.startsWith('MATTERMOST_TSNET_'))
+  ? (await import('./tailscale-auth.js')).parseTsnetConfig(process.env, STATE_DIR, MATTERMOST_CHANNEL_ID)
+  : undefined
+
 // ---------------------------------------------------------------------------
 // TUI tmux inject (optional path for runtimes that don't speak
 // `notifications/claude/channel`, e.g. Hermes, OpenCode, Codex)
@@ -419,7 +424,8 @@ If you have nothing meaningful to say, do NOT call either tool — stay silent. 
 
 Refer to your CLAUDE.md for domain-specific instructions on how to handle messages.`
 
-const mcp = new Server(
+function newMcpServer() {
+  return new Server(
   { name: 'mattermost', version: '0.1.0' },
   {
     capabilities: {
@@ -431,7 +437,14 @@ const mcp = new Server(
     },
     instructions: INSTRUCTIONS,
   },
-)
+  )
+}
+const mcp = newMcpServer()
+const remoteServers = new Set<Server>()
+function notifyClients(message: Parameters<Server['notification']>[0]) {
+  if (!remoteServers.size) return mcp.notification(message)
+  return Promise.allSettled([mcp.notification(message), ...[...remoteServers].map(server => server.notification(message))]).then(() => {})
+}
 
 // ---------------------------------------------------------------------------
 // Reply tool
@@ -492,6 +505,7 @@ function broadcastStopTyping(channelId: string) {
   }
 }
 
+function registerHandlers(mcp: Server) {
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
@@ -682,6 +696,16 @@ mcp.setNotificationHandler(PermissionRequestSchema, async ({ params }) => {
   }
 })
 
+}
+registerHandlers(mcp)
+function createRemoteMcp() {
+  const server = newMcpServer()
+  registerHandlers(server)
+  remoteServers.add(server)
+  server.onclose = () => remoteServers.delete(server)
+  return server
+}
+
 // Regex for permission verdict replies: "yes abcde" or "no abcde"
 // ID alphabet: lowercase a-z minus 'l'
 const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
@@ -690,12 +714,26 @@ const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 // Connect and run
 // ---------------------------------------------------------------------------
 
+const tsnet = tsnetConfig
+  ? await (await import('./tailscale-runtime.js')).startTsnet(tsnetConfig, MATTERMOST_URL, createRemoteMcp)
+  : undefined
+if (tsnet) {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => {
+    void tsnet.close().finally(() => process.exit(0))
+  })
+  process.once('beforeExit', () => { void tsnet.close() })
+  for (const event of ['uncaughtException', 'unhandledRejection'] as const) process.once(event, () => {
+    console.error('[mattermost-channel] fatal error; closing tailnet runtime')
+    void tsnet.close().finally(() => process.exit(1))
+  })
+}
 await mcp.connect(new StdioServerTransport())
 
 loadAccess()
 
 mmClient = new MattermostClient({
   url: MATTERMOST_URL,
+  ...(tsnet?.proxy ? { proxy: tsnet.proxy } : {}),
   token: MATTERMOST_BOT_TOKEN,
   channelId: MATTERMOST_CHANNEL_ID,
 
@@ -726,7 +764,7 @@ mmClient = new MattermostClient({
     // Check for permission verdict before forwarding as chat
     const verdict = PERMISSION_REPLY_RE.exec(post.message)
     if (verdict) {
-      await mcp.notification({
+      await notifyClients({
         method: 'notifications/claude/channel/permission' as any,
         params: {
           request_id: verdict[2].toLowerCase(),
@@ -773,7 +811,7 @@ mmClient = new MattermostClient({
       }
       // Standing handler instruction (no-op when unset).
       content = applyInboundPrefix(content, INBOUND_PREFIX)
-      await mcp.notification({
+      await notifyClients({
         method: 'notifications/claude/channel',
         params: {
           content,
@@ -826,4 +864,10 @@ watch(TYPING_DIR, (_event, filename) => {
   unlink(join(TYPING_DIR, filename)).catch(() => {})
 })
 
-await mmClient.connect()
+try {
+  await mmClient.connect()
+  await tsnet?.listen()
+} catch (error) {
+  await tsnet?.close()
+  throw error
+}
