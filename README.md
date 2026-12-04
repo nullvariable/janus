@@ -266,6 +266,59 @@ These agents run unattended around the clock on a Windows/WSL2 Docker Desktop ho
 | **Stale bind mounts after a host crash.** After a hard Windows/WSL crash, Docker Desktop loses the source of single-file bind mounts such as `~/.claude.json`. | Every agent container fails init with `OCI runtime create failed … no such file or directory` (exit 127). `restart: unless-stopped` retries the same broken mount indefinitely. | `scripts/boot-recovery.sh` runs at `@reboot`. It waits for the Docker daemon, removes leftover containers (including compose's half-created `<hash>_<service>` ones), and runs `up -d --force-recreate` so the mount sources are resolved again. |
 | **OAuth token rotation.** Claude Code refreshes `~/.claude/.credentials.json` by writing a new file and renaming it over the old one. A single-file bind mount keeps pointing at the old inode. | Consumers that mount just that file keep an expired token, and their LLM calls fail without any clear error. | `scripts/refresh-claude-creds.sh` runs every minute from cron. It copies the file atomically into a dedicated directory, which consumers mount instead, and can optionally rsync it to another host. |
 
+## Ports
+
+Everything in the failure-modes table above lives in about 1,100 lines of TypeScript. I wanted to know if those behaviors were actually written down, or just accreted in one codebase... so I had the bridge rebuilt from scratch in Go and in Roc, from the same written brief, and benchmarked all three.
+
+They were. Both ports implement the same list: ping keepalive, one loss handler per socket, capped backoff, a cursor that never moves backwards, ordered backfill that holds live posts until it finishes, and the O_EXCL claim that stops two processes from delivering the same post. Each behavior has a test in both ports. Go's claim test races eight child processes against the same claim file. Roc's suite was mutation-checked. Switch off the half-dead branch and two tests against its simulated Mattermost fail. Make `AlreadyExists` count as a claim and the two-process end-to-end test delivers every post twice. The one real hole was somewhere else, and it was in the original.
+
+The hole was in the [Tailscale identity auth](docs/tailscale-auth.md) described above. That feature went into all three implementations at once, against a locked `MATTERMOST_TSNET_*` contract. It's optional and env-gated. With every TSNET variable unset, none of it loads and the server behaves exactly as before. When it's on, it does two things. Client auth: tailnet identity, not a bearer token, decides who may connect to the MCP endpoint. Service auth: the server checks that Mattermost really is the tailnet device you expect before it sends the bot token anywhere.
+
+Roc's port was tested against a real `tailscale` 1.104.5 binary. On a node that has never joined a tailnet, `serve reset` fails with `netMap is nil`. The TypeScript reference ran that reset before `up` and treated any failure as fatal, so it could never start on a fresh node. Roc tolerates the failure only when the child `tailscaled`'s LocalAPI reports no saved Serve config, and fails closed otherwise. The reference now tolerates it only when no prior state file exists, and fails closed otherwise ([#7](https://github.com/nullvariable/janus/pull/7)). The port found a bug in the original.
+
+The resilience code ported cleanly. Where the three languages differ is what each one could do with Tailscale.
+
+### TypeScript (reference, [`mattermost-channel/`](mattermost-channel/))
+
+npm has no Tailscale library worth using. `tsnode` doesn't exist on npm (404). `tsnet` is a single 1.0.0 release from 2018 with no repository. `@nostr-agx/tailscale` is current, but it only does outbound relay through a bundled sidecar, with no listener and no WhoIs (Tailscale's lookup for which user and device is behind a peer address). So the bridge runs a child `tailscaled` in userspace mode and talks to its LocalAPI over Bun's unix-socket fetch. Inbound MCP reaches a loopback backend through Tailscale Serve. Serve overwrites `X-Forwarded-For` with the real peer address, and the backend trusts that header. Outbound REST and websocket traffic goes through a loopback CONNECT proxy over LocalAPI's `ts-dial`. It works, but it adds two trust boundaries the code has to defend: the forwarded header, and anything else sharing the loopback interface.
+
+### Go ([mattermost-mcp-go](https://github.com/nullvariable/mattermost-mcp-go))
+
+Go is the only one of the three with the real thing: [`tsnet`](https://tailscale.com/docs/features/tsnet) embedded in the binary. `Server.Listen` hands the bridge the peer address directly, so there's no Serve route, no loopback backend, and no forwarded header to trust. Outbound, `Server.Dial` connects through the embedded node, and the bridge checks the remote address against the Mattermost device it verified and pinned at startup. No CONNECT proxy either. Both trust boundaries from the TypeScript version are gone.
+
+The cost is size. Tailscale is compiled in even when every TSNET variable is unset, and the binary went from about 12 MB before auth to 36 MB after.
+
+One more gap: the official MCP Go SDK had no way to send Claude Code's channel notifications (a non-standard MCP method), so a small decorator wraps its stdio transport and writes those frames through the same connection under a shared mutex.
+
+### Roc ([mattermost-mcp-roc](https://github.com/nullvariable/mattermost-mcp-roc))
+
+Roc 0.1.0 on basic-cli 0.28.1 gave the port HTTP with TLS, raw TCP with read timeouts, and an O_EXCL file open, which covers the claim. It had no websocket client, no regex engine, and no concurrency at all: no threads, no async, no select. roc-mcp-sdk exists, but its stdio server owns the main loop, and this bridge has to watch stdin, the socket and its timers from one place. So the port hand-rolls an RFC 6455 codec (about 250 lines) and the MCP layer (about 260), and turns each regex into a small tested function.
+
+The resilience stack from the TypeScript `mattermost.ts` became a pure state machine: events in, commands out. One poll loop drives it. It waits up to 25 ms on stdin, then up to 25 ms on the socket, then ticks the timers. Even stdin needed a workaround. The platform can't read it with a timeout, so the loop reads through a spawned `cat` child. That poll loop is the design, and it's where Roc's 26 ms latency comes from.
+
+The porting brief assumed basic-cli couldn't listen on a socket. It can: `Tcp.listen!` and `UnixSocket.listen!` both exist, so client auth landed in full. Like TypeScript, it runs a child `tailscaled` and talks to LocalAPI over a unix socket. The Streamable HTTP server is hand-rolled too. roc-mcp-sdk's version is a stub that crashes with "not implemented in this release."
+
+Service auth is refused on purpose. The contract requires an HTTPS Mattermost. basic-cli has TLS only inside `Http`, never on a raw socket, so Roc can't open `wss://`. The brief's fallback was to verify the device through WhoIs, then connect normally, which for Roc means plain `ws://`. That's exactly the gap the contract exists to close. WhoIs checks the address DNS gave you at that moment. The socket opens later, to whatever DNS gives you then, and the bot token goes with it. A check that doesn't bind the connection is theater, so the port validates the setting and then refuses to start, with an error that says why.
+
+Two platform changes would close both gaps. TLS over a raw byte stream (basic-cli already links rustls for `Http`) would unlock service auth. Real concurrency would retire the 25 ms poll.
+
+### Benchmarks
+
+The native binaries start 30–50× faster than Bun and sit 5–10× lighter in memory. Bun wins the moment something happens: a new post reaches the agent in 0.19 ms, against 1.4 ms for Go and 26 ms for Roc, which is that 25 ms poll loop. All three recover from a half-dead socket in 1.7–2.0 s. Go consistently reconnects about 300 ms later than the other two and is the slowest to backfill. Neither gap is explained yet.
+
+| | TypeScript (Bun) | Go | Roc |
+|---|---:|---:|---:|
+| Startup: spawn → initialize | 207 ms | 6.48 ms | 4.17 ms |
+| Settled RSS (whole process tree) | 132.4 MiB | 24.6 MiB | 13.2 MiB |
+| Connect + backfill of 50 posts | 103 ms | 158 ms | 58.5 ms |
+| Post → notification (median of 100) | 0.19 ms | 1.40 ms | 26.3 ms |
+| Half-dead recovery (500 ms ping) | 1714 ms | 2003 ms | 1706 ms |
+| Delivery size | 175.7 MB\* | 36.3 MB | 6.7 MB |
+
+\*Bun runtime + `node_modules` + source, not comparable to a single static binary. Roc's 6.7 MB carries no Tailscale. That runs in the child `tailscaled`. Go's 36.3 MB has it compiled in.
+
+Medians of 7 interleaved runs on a single WSL2 host with no CPU pinning (indicative, not controlled), with Tailscale auth off: only the default stdio path was measured. Every subject passed every scenario in all 7 runs, and every outage post arrived in order. Methodology, raw samples and the full caveats are in [mattermost-mcp-bench](https://github.com/nullvariable/mattermost-mcp-bench).
+
 ## CLI (`janus`)
 
 A small zero-dep Node CLI in `cli/` wraps the common docker+tmux operations.
